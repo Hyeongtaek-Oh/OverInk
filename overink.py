@@ -19,7 +19,8 @@
   Ctrl+Alt+Q  종료
 
 기본 그리기 모드 단축키
-  P 펜 · H 형광펜 · A 화살표 · R 사각형 · O 원 · T 텍스트 · E 지우개
+  P 펜 · H 형광펜 · A 화살표 · R 사각형 · O 원 · T 텍스트 · S 올가미 선택 · E 지우개
+  (선택 중) Del 삭제 · Ctrl+D 복제 · 끌어서 이동 · Ctrl+끌기 복제 · 색 버튼 = 색 바꾸기
   1~6 기본 색 · 7 최근 사용자 색 · I 화면에서 색 추출(스포이드) · [ / ] 굵기 · Ctrl+Z 실행취소 · Ctrl+Shift+Z 다시실행
   C 전체 지우기 · Esc 투과 모드로 전환
   (고정) 휠 굵기 · Shift 누른 채 펜 = 직선 · 우클릭 드래그 지우개
@@ -38,7 +39,8 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QAbstractTextDocumentLayout, QAction, QColor, QCursor, QFont, QGuiApplication, QIcon,
-    QKeySequence, QPainter, QPainterPath, QPainterPathStroker, QPalette, QPen, QPixmap, QRegion,
+    QKeySequence, QPainter, QPainterPath, QPainterPathStroker, QPalette, QPen, QPixmap,
+    QPolygonF, QRegion,
     QTextDocument, QTextOption,
 )
 from PyQt6.QtWidgets import (
@@ -47,8 +49,8 @@ from PyQt6.QtWidgets import (
     QSystemTrayIcon, QTextEdit, QToolTip, QToolButton, QVBoxLayout, QWidget,
 )
 
-PEN, HIGHLIGHT, ARROW, RECT, ELLIPSE, TEXT, ERASER = (
-    "pen", "highlight", "arrow", "rect", "ellipse", "text", "eraser")
+PEN, HIGHLIGHT, ARROW, RECT, ELLIPSE, TEXT, SELECT, ERASER = (
+    "pen", "highlight", "arrow", "rect", "ellipse", "text", "select", "eraser")
 # 툴팁의 {id} 자리에는 현재 설정된 단축키가 "  [키]" 형태로 들어감
 TOOLS = [
     (PEN, "✎", "펜 — 자유롭게 그리기{pen}\nShift 누른 채 그리면 직선"),
@@ -59,6 +61,9 @@ TOOLS = [
     (TEXT, "T", "텍스트 — 클릭한 곳에 글자 입력{text}\n"
                 "한글·특수문자·이모지, 붙여넣기(Ctrl+V) 가능 · Enter 줄바꿈\n"
                 "Esc 또는 바깥 클릭으로 완료 · 글자 크기는 굵기(휠·[ ])로 조절"),
+    (SELECT, "➰", "올가미 선택 — 둘러 그린 영역 안의 그림·글자 선택{select}\n"
+                  "클릭 한 번으로 하나만 선택 · 선택한 것을 끌어서 이동 (Ctrl 누른 채 끌면 복제)\n"
+                  "삭제{delete_sel} · 복제{duplicate} · 색 버튼으로 색 바꾸기 · Esc 선택 해제"),
     (ERASER, "⌫", "지우개 — 닿은 획을 통째로 지움{eraser}\n우클릭 드래그로도 지울 수 있음"),
 ]
 COLORS = ["#ff3b30", "#ffcc00", "#34c759", "#0a84ff", "#ffffff", "#000000"]
@@ -76,6 +81,7 @@ KEY_ACTIONS = [
     (RECT, "사각형", "R", False),
     (ELLIPSE, "원", "O", False),
     (TEXT, "텍스트", "T", False),
+    (SELECT, "올가미 선택", "S", False),
     (ERASER, "지우개", "E", False),
     *[(f"color{i + 1}", f"색: {n}", str(i + 1), False) for i, n in enumerate(COLOR_NAMES)],
     ("color7", "색: 최근 사용자 색", "7", False),
@@ -85,6 +91,8 @@ KEY_ACTIONS = [
     ("undo", "실행 취소", "Ctrl+Z", False),
     ("redo", "다시 실행", "Ctrl+Shift+Z", False),
     ("clear", "전체 지우기", "C", False),
+    ("delete_sel", "선택 항목 삭제 (Backspace도 가능)", "Del", False),
+    ("duplicate", "선택 항목 복제", "Ctrl+D", False),
     ("passthrough", "투과 모드로 전환", "Esc", False),
 ]
 GLOBAL_KEYS = {a for a, _, _, g in KEY_ACTIONS if g}
@@ -182,7 +190,7 @@ def save_config(cfg: dict):
         print(f"[OverInk] 설정 저장 실패: {ex}", file=sys.stderr)
 
 
-@dataclass
+@dataclass(eq=False)  # 같은 모양의 복제본도 서로 다른 획으로 취급 (이력·선택은 객체 기준)
 class Stroke:
     tool: str
     color: QColor
@@ -192,6 +200,27 @@ class Stroke:
     _path: QPainterPath | None = None
     _hit: QPainterPath | None = None
     _doc: QTextDocument | None = None
+
+    def copy(self) -> "Stroke":
+        return Stroke(self.tool, QColor(self.color), self.width,
+                      [QPointF(p) for p in self.points], self.text)
+
+    def translate(self, d: QPointF):
+        self.points = [p + d for p in self.points]
+        self._path = None
+        self._hit = None
+
+    def inside_ratio(self, poly: QPolygonF) -> float:
+        """획의 몇 %가 다각형(올가미) 안에 있는지: 획을 따라 고르게 찍은 점으로 계산."""
+        if self.tool == TEXT:  # 글자 상자 안을 5x5 격자로
+            r = self.path().boundingRect()
+            pts = [QPointF(r.x() + r.width() * i / 4, r.y() + r.height() * j / 4)
+                   for i in range(5) for j in range(5)]
+        else:
+            path = self.path()
+            pts = [path.pointAtPercent(t / 32) for t in range(33)]
+        inside = sum(poly.containsPoint(p, Qt.FillRule.WindingFill) for p in pts)
+        return inside / len(pts)
 
     def doc(self) -> QTextDocument:
         if self._doc is None:
@@ -378,6 +407,9 @@ class Overlay(QWidget):
         self._label_timer.timeout.connect(self._hide_size_label)
         self._cache: QPixmap | None = None
         self.textbox: TextBox | None = None
+        self.lasso: list[QPointF] | None = None   # 그리는 중인 올가미
+        self.selection: list[Stroke] = []         # 선택된 획
+        self._drag: dict | None = None            # 선택 항목 끌기 상태
 
         self.keys: dict[str, str] = self.config["keys"]
         self._key_actions = {t: (lambda t=t: self.set_tool(t)) for t, _, _ in TOOLS}
@@ -392,6 +424,8 @@ class Overlay(QWidget):
             redo=self.redo,
             clear=self.clear,
             passthrough=lambda: self.set_drawing_mode(False),
+            delete_sel=self.delete_selection,
+            duplicate=self.duplicate_selection,
         )
         self._local_keys: dict[str, str] = {}
         self._rebuild_local_keys()
@@ -419,6 +453,7 @@ class Overlay(QWidget):
         else:
             self.commit_text()
             self._finish_stroke()
+            self.deselect()
         self.update()
         self.modeChanged.emit(on)
 
@@ -440,6 +475,7 @@ class Overlay(QWidget):
         """그림과 편집 이력을 보존한 채 화면에서 완전히 숨김."""
         self.commit_text()
         self._finish_stroke()
+        self.deselect()
         if self.picking:
             self.end_eyedropper()
         self.hide()
@@ -468,6 +504,9 @@ class Overlay(QWidget):
     # ---- settings -------------------------------------------------------
     def set_tool(self, tool: str):
         self.commit_text()
+        if tool != SELECT:
+            self._finish_stroke()
+            self.deselect()
         self.tool = tool
         self.update()
         self.stateChanged.emit()
@@ -475,7 +514,9 @@ class Overlay(QWidget):
     def set_color(self, c: str | QColor, remember: bool = False):
         old_cursor_rect = self._cursor_rect()
         self.color = QColor(c)
-        if self.tool == ERASER:
+        if self.selection:  # 선택 중이면 선택한 것의 색을 바꿈 (도구는 그대로)
+            self.recolor_selection(self.color)
+        elif self.tool == ERASER:
             self.tool = PEN
         if remember:
             self.remember_color(self.color)
@@ -563,6 +604,7 @@ class Overlay(QWidget):
     def undo(self):
         self.commit_text()
         self._finish_stroke()
+        self.deselect()
         if not self.undo_stack:
             return
         act = self.undo_stack.pop()
@@ -572,6 +614,7 @@ class Overlay(QWidget):
     def redo(self):
         self.commit_text()
         self._finish_stroke()
+        self.deselect()
         if not self.redo_stack:
             return
         act = self.redo_stack.pop()
@@ -594,6 +637,26 @@ class Overlay(QWidget):
                 for _, s in reversed(payload):
                     self.strokes.remove(s)
             changed = [s for _, s in payload]
+        elif kind == "add_many":  # 복제: 맨 위에 쌓인 획들
+            if reverse:
+                for s in payload:
+                    self.strokes.remove(s)
+            else:
+                self.strokes.extend(payload)
+            changed = list(payload)
+        elif kind == "move":  # payload: (획들, 이동량)
+            strokes, d = payload
+            dirty = QRegion()
+            for s in strokes:
+                dirty |= QRegion(s.paint_bounds())
+                s.translate(-d if reverse else d)
+                dirty |= QRegion(s.paint_bounds())
+            self._repaint_cache(dirty)
+            return self.stateChanged.emit()
+        elif kind == "recolor":  # payload: [(획, 이전 색, 새 색)]
+            for s, old, new in payload:
+                s.color = QColor(old if reverse else new)
+            changed = [s for s, _, _ in payload]
         else:  # clear: 화면 전체가 바뀜
             self.strokes = [] if not reverse else list(payload)
             return self._dirty()
@@ -625,6 +688,7 @@ class Overlay(QWidget):
     def clear(self):
         self.commit_text()
         self._finish_stroke()
+        self.deselect()
         if self.strokes:
             self._push(("clear", list(self.strokes)))
             self.strokes = []
@@ -657,6 +721,12 @@ class Overlay(QWidget):
         act = self._local_keys.get(event_seq(e))
         if self.picking and (e.key() == Qt.Key.Key_Escape or act == "passthrough"):
             return self.end_eyedropper()
+        if self.selection or self.lasso is not None:
+            if e.key() == Qt.Key.Key_Escape or act == "passthrough":
+                self.lasso = None
+                return self.deselect()
+            if e.key() == Qt.Key.Key_Backspace and not act:
+                return self.delete_selection()
         if act:
             return self._key_actions[act]()
         super().keyPressEvent(e)
@@ -687,6 +757,8 @@ class Overlay(QWidget):
             return
         if self.tool == TEXT:
             return self.begin_text(pos)
+        if self.tool == SELECT:
+            return self._select_press(pos, e.modifiers())
         self.current = Stroke(self.tool, QColor(self.color), self.pen_width, [pos])
         if self.tool not in (PEN, HIGHLIGHT):
             self.current.points.append(pos)
@@ -711,6 +783,8 @@ class Overlay(QWidget):
         self.cursor_in = True
         if not self.drawing_mode:
             return
+        if self._drag is not None or self.lasso is not None:
+            return self._select_move(pos, old_rect)
         if not e.buttons() and self.current is None:
             # 커서만 움직일 땐 커서 주변만 다시 그림 (대형 화면 성능)
             self.update(old_rect.united(self._cursor_rect()))
@@ -737,6 +811,7 @@ class Overlay(QWidget):
 
     def mouseReleaseEvent(self, e):
         self._finish_stroke()
+        self._select_release()
 
     def _finish_erasing(self):
         """새 지우기를 시작하기 전에 이전 삭제 내역을 이력에 보존."""
@@ -762,6 +837,141 @@ class Overlay(QWidget):
             else:
                 self._push(("add", s))
             self.remember_color(s.color)
+
+    # ---- 올가미 선택 -----------------------------------------------------
+    def selection_rect(self) -> QRect:
+        """선택된 획을 모두 감싸는 사각형 (화면 갱신·끌기 판정용)."""
+        r = QRect()
+        for s in self.selection:
+            r = r.united(s.paint_bounds())
+        return r
+
+    def _selection_frame(self) -> QRect:
+        return self.selection_rect().adjusted(-6, -6, 6, 6)
+
+    def _over_selection(self, pos: QPointF) -> bool:
+        return bool(self.selection) and self._selection_frame().contains(pos.toPoint())
+
+    def deselect(self):
+        if self.selection or self.lasso is not None:
+            area = self._selection_frame().adjusted(-4, -4, 4, 4)
+            if self.lasso:
+                area = area.united(QPolygonF(self.lasso).boundingRect().toAlignedRect().adjusted(-4, -4, 4, 4))
+            self.selection = []
+            self.lasso = None
+            self._drag = None
+            self.update(area)
+            self.stateChanged.emit()
+
+    def _select_press(self, pos: QPointF, mods):
+        if self._over_selection(pos):  # 선택한 것 끌기 (Ctrl = 복제해서 끌기)
+            self._drag = {"start": pos, "moved": QPointF(), "dup": None}
+            if mods & Qt.KeyboardModifier.ControlModifier:
+                copies = [s.copy() for s in self.selection]
+                self.strokes.extend(copies)
+                self._drag["orig"] = self.selection
+                self.selection = copies
+                self._drag["dup"] = copies
+                self._repaint_cache(QRegion(self.selection_rect()))
+            return
+        self.deselect()
+        self.lasso = [pos]
+
+    def _select_move(self, pos: QPointF, old_cursor: QRect):
+        if self._drag is not None:
+            want = pos - self._drag["start"]
+            want = QPointF(round(want.x()), round(want.y()))  # 정수 단위로 (글자가 흐려지지 않게)
+            step = want - self._drag["moved"]
+            if not step.isNull():
+                dirty = QRegion(self._selection_frame().adjusted(-4, -4, 4, 4))
+                for s in self.selection:
+                    s.translate(step)
+                self._drag["moved"] = want
+                dirty |= QRegion(self._selection_frame().adjusted(-4, -4, 4, 4))
+                self._repaint_cache(dirty)
+            self.update(old_cursor.united(self._cursor_rect()))
+            return
+        last = self.lasso[-1]
+        if (pos - last).manhattanLength() >= 2:
+            self.lasso.append(pos)
+            # 바뀌는 곳 = 처음점·직전점·새 점이 이루는 삼각형 (닫는 선과 채우기가 여기서만 달라짐)
+            self.update(QPolygonF([self.lasso[0], last, pos]).boundingRect()
+                        .toAlignedRect().adjusted(-4, -4, 4, 4))
+        self.update(old_cursor.united(self._cursor_rect()))
+
+    def _select_release(self):
+        if self._drag is not None:
+            drag, self._drag = self._drag, None
+            d = drag["moved"]
+            if drag["dup"] is not None:
+                if d.isNull():  # 제자리 복제는 의미 없으니 취소 (원본 선택은 유지)
+                    area = QRegion(self._selection_frame())
+                    for s in drag["dup"]:
+                        self.strokes.remove(s)
+                    self.selection = drag["orig"]
+                    self._repaint_cache(area)
+                    return self.stateChanged.emit()
+                self._push(("add_many", list(drag["dup"])), painted=True)
+            elif not d.isNull():
+                self._push(("move", (list(self.selection), d)), painted=True)
+            return
+        if self.lasso is None:
+            return
+        pts, self.lasso = self.lasso, None
+        area = QPolygonF(pts).boundingRect().toAlignedRect().adjusted(-4, -4, 4, 4)
+        length = sum((pts[i + 1] - pts[i]).manhattanLength() for i in range(len(pts) - 1))
+        if length < 6:  # 그냥 클릭 = 그 자리의 맨 위 획 하나 선택
+            p = pts[0]
+            hit = [s for s in reversed(self.strokes) if s.hit_shape().contains(p)]
+            self.selection = hit[:1]
+        else:
+            poly = QPolygonF(pts)
+            box = poly.boundingRect()
+            self.selection = [s for s in self.strokes
+                              if box.intersects(QRectF(s.paint_bounds())) and s.inside_ratio(poly) >= 0.5]
+        self.update(area.united(self._selection_frame().adjusted(-4, -4, 4, 4)))
+        self.stateChanged.emit()
+
+    def delete_selection(self):
+        if not self.selection:
+            return
+        sel = set(self.selection)
+        erased = [(i, s) for i, s in enumerate(self.strokes) if s in sel]
+        dirty = QRegion(self._selection_frame().adjusted(-4, -4, 4, 4))
+        self.strokes = [s for s in self.strokes if s not in sel]
+        self.selection = []
+        self._repaint_cache(dirty)
+        self._push(("erase", erased), painted=True)
+
+    def duplicate_selection(self):
+        """선택한 것을 약간 비켜서 복제하고, 복제본을 선택."""
+        if not self.selection:
+            return
+        old = self._selection_frame().adjusted(-4, -4, 4, 4)
+        order = {id(s): i for i, s in enumerate(self.strokes)}
+        copies = [s.copy() for s in sorted(self.selection, key=lambda s: order.get(id(s), 0))]
+        for c in copies:
+            c.translate(QPointF(24, 24))
+        self.strokes.extend(copies)
+        self.selection = copies
+        self._repaint_cache(QRegion(old) | QRegion(self._selection_frame().adjusted(-4, -4, 4, 4)))
+        self._push(("add_many", copies), painted=True)
+
+    def recolor_selection(self, color: QColor):
+        changes = [(s, QColor(s.color), QColor(color)) for s in self.selection if s.color != color]
+        if not changes:
+            return
+        for s, _, new in changes:
+            s.color = QColor(new)
+        last = self.undo_stack[-1] if self.undo_stack else None
+        if (last is not None and last[0] == "recolor" and not self.redo_stack
+                and {id(s) for s, _, _ in last[1]} == {id(s) for s in self.selection}):
+            # 팔레트에서 색을 끌며 고르는 중: 한 번의 색 바꾸기로 합침
+            last[1][:] = [(s, old, QColor(color)) for s, old, _ in last[1]]
+            self.stateChanged.emit()
+        else:
+            self._push(("recolor", changes), painted=True)
+        self._repaint_cache(QRegion(self._selection_frame()))
 
     # ---- 텍스트 ---------------------------------------------------------
     def begin_text(self, pos: QPointF):
@@ -812,6 +1022,10 @@ class Overlay(QWidget):
                 self.erased_now.append((self._orig_index(i), s))
                 dirty |= QRegion(s.paint_bounds())
                 del self.strokes[i]
+        if self.selection and not dirty.isEmpty():
+            dirty |= QRegion(self._selection_frame().adjusted(-4, -4, 4, 4))
+            alive = set(self.strokes)
+            self.selection = [s for s in self.selection if s in alive]
         self._repaint_cache(dirty)
 
     def _orig_index(self, cur_idx: int) -> int:
@@ -852,6 +1066,23 @@ class Overlay(QWidget):
             if self.current is not None:
                 qp.setRenderHint(QPainter.RenderHint.Antialiasing)
                 self.current.paint(qp)
+        if self.lasso and len(self.lasso) > 1:  # 그리는 중인 올가미 (흰/검 점선)
+            qp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            qp.setBrush(QColor(10, 132, 255, 30))
+            poly = QPolygonF(self.lasso)
+            qp.setPen(QPen(QColor(0, 0, 0, 160), 1.5))
+            qp.drawPolygon(poly)
+            qp.setPen(QPen(QColor(255, 255, 255, 230), 1.5, Qt.PenStyle.DashLine))
+            qp.drawPolygon(poly)
+        if self.selection and self.ink_visible:  # 선택 영역 표시
+            r = QRectF(self._selection_frame())
+            qp.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            qp.fillRect(r, QColor(10, 132, 255, 28))
+            qp.setBrush(Qt.BrushStyle.NoBrush)
+            qp.setPen(QPen(QColor(10, 132, 255, 230), 2))
+            qp.drawRect(r)
+            qp.setPen(QPen(QColor(255, 255, 255, 230), 1, Qt.PenStyle.DashLine))
+            qp.drawRect(r)
         if self.textbox is not None:  # 입력 상자 위치 표시 (어떤 배경에서도 보이게 흰/검 점선)
             r = QRectF(self.textbox.geometry()).adjusted(-5, -3, 5, 3)
             qp.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -874,6 +1105,8 @@ class Overlay(QWidget):
             return self.pen_width * 3 / 2
         if self.tool == TEXT:
             return text_px(self.pen_width) * 0.6
+        if self.tool == SELECT:
+            return 10
         return self.pen_width / 2
 
     MAG_N, MAG_CELL = 11, 12  # 돋보기: 11x11 픽셀을 12배 확대
@@ -943,6 +1176,16 @@ class Overlay(QWidget):
             qp.setPen(QPen(light, 1.5))
             qp.setBrush(QColor(0, 0, 0, 40))
             qp.drawEllipse(p, r, r)
+        elif self.tool == SELECT:  # 선택 위 = 이동(4방향 화살표), 그 외 = 십자
+            moving = self._over_selection(p) or self._drag is not None
+            for color, w in ((dark, 3.5), (light, 1.5)):
+                qp.setPen(QPen(color, w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    tip = p + QPointF(dx * 10, dy * 10)
+                    qp.drawLine(p + QPointF(dx * (0 if moving else 3), dy * (0 if moving else 3)), tip)
+                    if moving:
+                        qp.drawLine(tip, tip + QPointF(-dx * 4 + dy * 4, -dy * 4 + dx * 4))
+                        qp.drawLine(tip, tip + QPointF(-dx * 4 - dy * 4, -dy * 4 - dx * 4))
         elif self.tool == TEXT:  # 글자 높이만 한 I-빔 (현재 색)
             s = max(3.0, r * 0.3)
             for color, w in ((dark, 4.0), (light, 2.5), (QColor(self.color), 1.5)):
