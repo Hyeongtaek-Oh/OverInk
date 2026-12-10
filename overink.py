@@ -756,6 +756,8 @@ class Overlay(QWidget):
         super().keyPressEvent(e)
 
     def wheelEvent(self, e):
+        if self.tool == SELECT:  # 올가미에는 굵기가 없으므로 휠은 무시
+            return
         self.change_width(1 if e.angleDelta().y() > 0 else -1)
 
     def mousePressEvent(self, e):

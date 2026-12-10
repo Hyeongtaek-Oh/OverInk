@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QApplication
 
@@ -333,6 +333,16 @@ class SelectionTests(unittest.TestCase):
         self.ov.duplicate_selection()
         self.assertEqual(self.ov.strokes[-1].scale, sc)
         self.assert_cache_consistent()
+
+    def test_wheel_ignored_with_lasso_tool(self):
+        e = Mock()
+        e.angleDelta.return_value = QPoint(0, 120)
+        self.ov.wheelEvent(e)
+        self.assertEqual(self.ov.pen_width, 4)
+        self.assertFalse(self.ov.show_size_label)
+        self.ov.set_tool(overink.PEN)
+        self.ov.wheelEvent(e)
+        self.assertEqual(self.ov.pen_width, 5)
 
     def test_switching_tool_clears_selection(self):
         self.lasso(QPointF(125, 100))
