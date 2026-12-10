@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from PyQt6.QtCore import QPointF, Qt
+from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QApplication
 
@@ -274,6 +274,65 @@ class SelectionTests(unittest.TestCase):
         self.ov.undo()
         self.ov.undo()
         self.assertEqual(self.ov.strokes, [self.a, self.b, self.t])
+
+    def handle_drag(self, name, delta, mods=Qt.KeyboardModifier.NoModifier):
+        start = self.ov._handle_points()[name]
+        self.mouse("press", start, mods=mods)
+        self.mouse("move", start + delta / 2, mods=mods)
+        self.mouse("move", start + delta, mods=mods)
+        self.mouse("release", start + delta, mods=mods)
+
+    def test_corner_handle_scales_uniformly_with_width_and_text(self):
+        self.lasso(QPointF(50, 50), QPointF(350, 50), QPointF(350, 380), QPointF(50, 380))
+        geo = QRectF()
+        for st in self.ov.selection:
+            geo = geo.united(st.path().boundingRect())
+        origin = geo.topLeft()  # 반대쪽 실제 가장자리가 고정점
+        before_a = [QPointF(p) for p in self.a.points]
+        self.handle_drag("br", QPointF(geo.width(), geo.height()))  # 대각선으로 두 배
+        for p0, p1 in zip(before_a, self.a.points):
+            self.assertAlmostEqual(p1.x() - origin.x(), 2 * (p0.x() - origin.x()), places=3)
+            self.assertAlmostEqual(p1.y() - origin.y(), 2 * (p0.y() - origin.y()), places=3)
+        self.assertAlmostEqual(self.a.width, 8)
+        self.assertAlmostEqual(self.t.scale, 2)
+        self.assertEqual(self.t.width, 4)  # 글자는 굵기 대신 비율로
+        self.assertEqual(self.b.points[0], QPointF(400, 400))
+        self.assert_cache_consistent()
+        self.ov.undo()
+        self.assertEqual(self.a.points, before_a)
+        self.assertAlmostEqual(self.a.width, 4)
+        self.assertAlmostEqual(self.t.scale, 1)
+        self.assert_cache_consistent()
+        self.ov.redo()
+        self.assertAlmostEqual(self.t.scale, 2)
+        self.assert_cache_consistent()
+
+    def test_edge_handle_stretches_one_axis_only(self):
+        self.lasso(QPointF(380, 380), QPointF(520, 380), QPointF(520, 470), QPointF(380, 470))
+        self.assertEqual(self.ov.selection, [self.b])
+        y0 = [p.y() for p in self.b.points]
+        self.handle_drag("r", QPointF(100, 30))
+        self.assertEqual([p.y() for p in self.b.points], y0)
+        self.assertGreater(self.b.points[1].x(), 500)
+        self.assertEqual(self.b.points[0].x(), 400)  # 왼쪽 변 고정
+        self.assertEqual(self.b.width, 4)
+        self.assert_cache_consistent()
+
+    def test_handle_cannot_flip_or_collapse(self):
+        self.lasso(QPointF(380, 380), QPointF(520, 380), QPointF(520, 470), QPointF(380, 470))
+        self.handle_drag("br", QPointF(-1000, -1000))
+        r = QRectF(self.b.points[0], self.b.points[1])
+        self.assertGreater(r.width(), 0)
+        self.assertGreater(r.height(), 0)
+
+    def test_scaled_copy_keeps_scale(self):
+        self.lasso(QPointF(125, 300) + QPointF(5, 5))
+        self.assertEqual(self.ov.selection, [self.t])
+        self.handle_drag("br", QPointF(40, 20))
+        sc = self.t.scale
+        self.ov.duplicate_selection()
+        self.assertEqual(self.ov.strokes[-1].scale, sc)
+        self.assert_cache_consistent()
 
     def test_switching_tool_clears_selection(self):
         self.lasso(QPointF(125, 100))
